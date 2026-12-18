@@ -94,3 +94,23 @@ def test_audit_firewall_rules_flags_risky_wan_pass_and_unlogged_block():
     assert "WAN_ANY_ANY_PASS" in codes
     assert "UNLOGGED_WAN_BLOCK" in codes
     assert "DISABLED_RULE" in codes
+
+
+def test_parse_filterlog_rest_text_wrapper_ipv6():
+    entry = {
+        "id": 0,
+        "text": (
+            "Dec 18 07:56:53 pfSense filterlog[74120]: "
+            "6,,,1000000105,vtnet1.100,match,block,in,6,0x00,0x10fc4,255,UDP,17,108,"
+            "fe80::7a28:caff:fe80:2a3a,ff02::fb,5353,5353,108"
+        ),
+    }
+    parsed = parse_filterlog_entry(entry)
+    assert parsed is not None
+    assert parsed["action"] == "block"
+    assert parsed["interface"] == "vtnet1.100"
+    assert parsed["protocol"] == "udp"
+    assert parsed["src_ip"] == "fe80::7a28:caff:fe80:2a3a"
+    assert parsed["dst_ip"] == "ff02::fb"
+    assert parsed["src_port"] == "5353"
+    assert parsed["dst_port"] == "5353"

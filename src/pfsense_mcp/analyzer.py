@@ -13,6 +13,8 @@ _FILTERLOG_PREFIX_RE = re.compile(r"filterlog\[\d+\]:\s*(.+)$")
 def parse_filterlog_entry(entry: str | dict[str, Any]) -> dict[str, Any] | None:
     """Parse a raw pfSense filterlog line or REST API log dict into a normalized dict."""
     if isinstance(entry, dict):
+        if isinstance(entry.get("text"), str) and not (entry.get("action") or entry.get("src") or entry.get("src_ip")):
+            return parse_filterlog_entry(entry["text"])
         src_ip = entry.get("src") or entry.get("src_ip") or entry.get("source")
         dst_ip = entry.get("dst") or entry.get("dst_ip") or entry.get("destination")
         if not (entry.get("action") or src_ip or dst_ip):
@@ -48,8 +50,8 @@ def parse_filterlog_entry(entry: str | dict[str, Any]) -> dict[str, Any] | None:
         dst_ip = fields[19]
         src_port = fields[20] if len(fields) > 20 and protocol in {"tcp", "udp"} else ""
         dst_port = fields[21] if len(fields) > 21 and protocol in {"tcp", "udp"} else ""
-    elif ip_version == "6" and len(fields) >= 18:
-        protocol = fields[13].lower()
+    elif ip_version == "6" and len(fields) >= 17:
+        protocol = fields[12].lower()
         src_ip = fields[15]
         dst_ip = fields[16]
         src_port = fields[17] if len(fields) > 17 and protocol in {"tcp", "udp"} else ""
