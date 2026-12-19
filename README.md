@@ -37,7 +37,7 @@ Copy-Item .env.example .env
 ```
 
 ### 3. Koppla till Antigravity / Claude / Cursor
-Använd konfigurationen i `mcp_config.example.json` i din MCP-klient.
+Lägg till servern i din MCP-klient (t.ex. via `uv --directory <sökväg-till-projektet> run pfsense-mcp` med miljövariablerna från `.env.example`).
 
 ### 4. Köra tester
 ```powershell
