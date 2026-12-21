@@ -1,3 +1,5 @@
+import pytest
+
 from pfsense_mcp.analyzer import (
     analyze_traffic_logs,
     audit_firewall_rules,
@@ -305,3 +307,30 @@ def test_audit_uses_configured_wan_interfaces_and_string_interface():
     ]
     assert "WAN_ANY_ANY_PASS" not in _codes(audit_firewall_rules(rules))
     assert "WAN_ANY_ANY_PASS" in _codes(audit_firewall_rules(rules, wan_interfaces={"wan", "opt1"}))
+
+
+@pytest.mark.parametrize("restriction", [{"sched": "BusinessHours"}, {"tagged": "VPN"}, {"source_port": "53"}])
+def test_audit_restricted_catch_all_does_not_make_later_rules_unreachable(restriction):
+    rules = [
+        {
+            "id": 0,
+            "interface": ["lan"],
+            "type": "block",
+            "ipprotocol": "inet46",
+            "protocol": None,
+            "source": "any",
+            "destination": "any",
+            "descr": "Restricted",
+            **restriction,
+        },
+        {
+            "id": 1,
+            "interface": ["lan"],
+            "type": "pass",
+            "protocol": "tcp",
+            "source": "any",
+            "destination": "10.0.0.1",
+            "descr": "Still reachable",
+        },
+    ]
+    assert "UNREACHABLE_RULE" not in _codes(audit_firewall_rules(rules))

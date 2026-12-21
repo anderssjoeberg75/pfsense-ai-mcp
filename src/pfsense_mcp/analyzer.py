@@ -383,6 +383,11 @@ def audit_firewall_rules(
             and destination_any
             and any_protocol
             and any_dst_port
+            and _is_any_port(rule.get("source_port"))
+            # A schedule limits when the rule applies and a tag limits what it matches,
+            # so later rules can still match: such a rule is not a catch-all.
+            and not rule.get("sched")
+            and not rule.get("tagged")
         ):
             catch_all_by_interface[ifaces[0]] = rule
 
