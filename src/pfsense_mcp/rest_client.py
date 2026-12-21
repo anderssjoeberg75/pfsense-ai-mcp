@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ssl
 from typing import Any
+
 import httpx
 
 from pfsense_mcp.config import PfSenseSettings
@@ -12,22 +14,54 @@ class PfSenseAPIError(Exception):
     """Raised when the pfSense REST API returns an error or is misconfigured."""
 
 
+def _error_detail(payload: Any, fallback: str) -> str:
+    if isinstance(payload, dict):
+        detail = payload.get("message") or payload.get("status")
+        if detail:
+            return str(detail)
+    return fallback.strip() or "no details"
+
+
 class PfSenseRestClient:
-    """Async HTTP client for pfSense REST API v2."""
+    """Async HTTP client for pfSense REST API v2 with a reused connection pool."""
 
     def __init__(self, settings: PfSenseSettings) -> None:
         self.settings = settings
+        self._client: httpx.AsyncClient | None = None
 
     def _build_headers(self) -> dict[str, str]:
         headers: dict[str, str] = {"Accept": "application/json"}
-        if self.settings.api_key:
-            headers["X-API-Key"] = self.settings.api_key
+        api_key = self.settings.api_key.get_secret_value()
+        if api_key:
+            headers["X-API-Key"] = api_key
         return headers
 
     def _build_auth(self) -> tuple[str, str] | None:
-        if not self.settings.api_key and self.settings.username and self.settings.password:
-            return (self.settings.username, self.settings.password)
+        password = self.settings.password.get_secret_value()
+        if not self.settings.api_key.get_secret_value() and self.settings.username and password:
+            return (self.settings.username, password)
         return None
+
+    def _build_verify(self) -> bool | ssl.SSLContext:
+        if self.settings.ca_cert_path:
+            return ssl.create_default_context(cafile=self.settings.ca_cert_path)
+        return self.settings.verify_ssl
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                base_url=self.settings.base_url,
+                verify=self._build_verify(),
+                timeout=self.settings.timeout,
+                headers=self._build_headers(),
+                auth=self._build_auth(),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
 
     async def _request(
         self,
@@ -43,14 +77,10 @@ class PfSenseRestClient:
                 "(or PFSENSE_USERNAME/PFSENSE_PASSWORD)."
             )
 
-        url = f"{self.settings.base_url}{path}"
-        async with httpx.AsyncClient(
-            verify=self.settings.verify_ssl,
-            timeout=self.settings.timeout,
-            headers=self._build_headers(),
-            auth=self._build_auth(),
-        ) as client:
-            response = await client.request(method, url, params=params, json=json_body)
+        try:
+            response = await self._get_client().request(method, path, params=params, json=json_body)
+        except httpx.HTTPError as exc:
+            raise PfSenseAPIError(f"pfSense API request failed: {type(exc).__name__}: {exc}") from exc
 
         try:
             payload = response.json()
@@ -58,30 +88,36 @@ class PfSenseRestClient:
             payload = {"message": response.text}
 
         if response.status_code >= 400:
-            detail = payload.get("message") or payload.get("status") or response.text
+            detail = _error_detail(payload, response.text)
             raise PfSenseAPIError(f"pfSense API error {response.status_code}: {detail}")
 
         if isinstance(payload, dict) and "data" in payload:
             return payload["data"]
         return payload
 
-    async def get_system_status(self) -> dict[str, Any]:
-        return await self._request("GET", "/api/v2/status/system")
-
-    async def get_interfaces(self) -> list[dict[str, Any]]:
-        data = await self._request("GET", "/api/v2/status/interfaces")
+    async def _get_list(self, path: str, params: dict[str, Any] | None = None) -> list[Any]:
+        data = await self._request("GET", path, params=params)
         return data if isinstance(data, list) else []
 
+    async def get_system_status(self) -> dict[str, Any]:
+        data = await self._request("GET", "/api/v2/status/system")
+        return data if isinstance(data, dict) else {"raw": data}
+
+    async def get_interfaces(self) -> list[dict[str, Any]]:
+        return await self._get_list("/api/v2/status/interfaces")
+
     async def get_firewall_rules(self, interface: str | None = None) -> list[dict[str, Any]]:
-        data = await self._request("GET", "/api/v2/firewall/rules")
-        rules = data if isinstance(data, list) else []
+        rules = await self._get_list("/api/v2/firewall/rules")
         if interface:
             target = interface.lower()
-            rules = [
-                r for r in rules
-                if target in [str(i).lower() for i in (r.get("interface") or [])]
-            ]
+            rules = [r for r in rules if target in rule_interfaces(r)]
         return rules
+
+    async def get_firewall_rule(self, rule_id: int) -> dict[str, Any]:
+        data = await self._request("GET", "/api/v2/firewall/rule", params={"id": rule_id})
+        if not isinstance(data, dict):
+            raise PfSenseAPIError(f"Firewall rule {rule_id} was not found.")
+        return data
 
     async def create_firewall_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
         return await self._request("POST", "/api/v2/firewall/rule", json_body=rule)
@@ -93,13 +129,18 @@ class PfSenseRestClient:
         return await self._request("POST", "/api/v2/firewall/apply", json_body={})
 
     async def get_aliases(self) -> list[dict[str, Any]]:
-        data = await self._request("GET", "/api/v2/firewall/aliases")
-        return data if isinstance(data, list) else []
+        return await self._get_list("/api/v2/firewall/aliases")
 
     async def get_dhcp_leases(self) -> list[dict[str, Any]]:
-        data = await self._request("GET", "/api/v2/services/dhcpd/leases")
-        return data if isinstance(data, list) else []
+        return await self._get_list("/api/v2/services/dhcpd/leases")
 
     async def get_firewall_logs(self, limit: int = 100) -> list[Any]:
-        data = await self._request("GET", "/api/v2/status/logs/firewall", params={"limit": limit})
-        return data if isinstance(data, list) else []
+        return await self._get_list("/api/v2/status/logs/firewall", params={"limit": limit})
+
+
+def rule_interfaces(rule: dict[str, Any]) -> list[str]:
+    """Return a rule's interfaces as a lowercase list (accepts list or comma-separated string)."""
+    value = rule.get("interface") or []
+    if isinstance(value, str):
+        value = value.split(",")
+    return [str(i).strip().lower() for i in value if str(i).strip()]
