@@ -503,6 +503,8 @@ def _log_startup_warnings(settings: PfSenseSettings) -> None:
 def main() -> None:
     """Entry point for running the pfSense MCP server over stdio."""
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     settings = load_settings()
     configure_audit_logger(settings.audit_log_path)
     _log_startup_warnings(settings)
