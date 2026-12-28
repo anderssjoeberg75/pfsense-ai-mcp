@@ -18,7 +18,7 @@ from typing import Any
 
 import paramiko
 
-from pfsense_mcp.config import PfSenseSettings
+from pfsense_mcp.config import PfSenseSettings, sanitize_error_text
 from pfsense_mcp.validation import validate_ip
 
 
@@ -126,10 +126,12 @@ class PfSenseSSHClient:
             hint = ""
             if "not found in known_hosts" in str(exc):
                 hint = " Add the firewall to known_hosts (ssh-keyscan) or set PFSENSE_SSH_HOST_KEY_FINGERPRINT."
-            raise PfSenseSSHError(f"SSH connection failed: {exc}.{hint}") from exc
+            safe_exc = sanitize_error_text(str(exc), self.settings)
+            raise PfSenseSSHError(f"SSH connection failed: {safe_exc}.{hint}") from exc
         except OSError as exc:
             client.close()
-            raise PfSenseSSHError(f"SSH connection failed: {exc}") from exc
+            safe_exc = sanitize_error_text(str(exc), self.settings)
+            raise PfSenseSSHError(f"SSH connection failed: {safe_exc}") from exc
         return client
 
     def _is_alive(self, client: paramiko.SSHClient) -> bool:
@@ -157,10 +159,12 @@ class PfSenseSSHClient:
             except (paramiko.SSHException, OSError) as exc:
                 client.close()
                 self._client = None
-                raise PfSenseSSHError(f"SSH command failed: {exc}") from exc
+                safe_exc = sanitize_error_text(str(exc), self.settings)
+                raise PfSenseSSHError(f"SSH command failed: {safe_exc}") from exc
 
         if exit_code != 0 and not out.strip():
-            raise PfSenseSSHError(f"SSH command failed ({exit_code}): {err.strip()}")
+            safe_err = sanitize_error_text(err, self.settings)
+            raise PfSenseSSHError(f"SSH command failed ({exit_code}): {safe_err}")
         return out
 
     async def _run(self, name: str, **params: int) -> str:

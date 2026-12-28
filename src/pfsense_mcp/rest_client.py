@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from pfsense_mcp.config import PfSenseSettings
+from pfsense_mcp.config import PfSenseSettings, sanitize_error_text
 
 
 class PfSenseAPIError(Exception):
@@ -55,6 +55,7 @@ class PfSenseRestClient:
                 timeout=self.settings.timeout,
                 headers=self._build_headers(),
                 auth=self._build_auth(),
+                follow_redirects=False,
             )
         return self._client
 
@@ -80,7 +81,8 @@ class PfSenseRestClient:
         try:
             response = await self._get_client().request(method, path, params=params, json=json_body)
         except httpx.HTTPError as exc:
-            raise PfSenseAPIError(f"pfSense API request failed: {type(exc).__name__}: {exc}") from exc
+            safe_exc = sanitize_error_text(str(exc), self.settings)
+            raise PfSenseAPIError(f"pfSense API request failed: {type(exc).__name__}: {safe_exc}") from exc
 
         try:
             payload = response.json()
@@ -88,7 +90,7 @@ class PfSenseRestClient:
             payload = {"message": response.text}
 
         if response.status_code >= 400:
-            detail = _error_detail(payload, response.text)
+            detail = sanitize_error_text(_error_detail(payload, response.text), self.settings)
             raise PfSenseAPIError(f"pfSense API error {response.status_code}: {detail}")
 
         if isinstance(payload, dict) and "data" in payload:

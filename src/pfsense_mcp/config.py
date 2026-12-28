@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
+import re
 import secrets
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -15,6 +18,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_ENV_FILE = ".env"
 ENV_FILE_VARIABLE = "PFSENSE_ENV_FILE"
+REDACTED = "***redacted***"
+_URL_CREDS_RE = re.compile(r"(https?://[^/\s:@]+:)([^/\s@]+)(@)", re.IGNORECASE)
 
 
 class SafeModeBlockedError(Exception):
@@ -101,6 +106,22 @@ def load_settings() -> PfSenseSettings:
     return PfSenseSettings(_env_file=env_file)  # type: ignore[call-arg]
 
 
+def sanitize_error_text(text: str, settings: PfSenseSettings, *, max_length: int = 400) -> str:
+    """Redact configured secrets and embedded URL credentials and cap length in error messages."""
+    cleaned = _URL_CREDS_RE.sub(rf"\1{REDACTED}\3", str(text))
+    for secret in (
+        settings.api_key.get_secret_value(),
+        settings.password.get_secret_value(),
+        settings.ssh_password.get_secret_value(),
+    ):
+        if secret:
+            cleaned = cleaned.replace(secret, REDACTED)
+    cleaned = cleaned.strip()
+    if max_length > 0 and len(cleaned) > max_length:
+        return cleaned[:max_length].rstrip() + "..."
+    return cleaned
+
+
 def payload_fingerprint(action: str, payload: dict[str, Any]) -> str:
     """Return a stable SHA-256 fingerprint of an action and its payload."""
     canonical = json.dumps({"action": action, "payload": payload}, sort_keys=True, default=str)
@@ -115,9 +136,11 @@ class SafeModeGuard:
     payload (or to the rule being deleted) invalidates it. Tokens are single-use.
     """
 
-    def __init__(self, safe_mode: bool = True, ttl_seconds: int = 300) -> None:
+    def __init__(self, safe_mode: bool = True, ttl_seconds: int = 300, max_pending: int = 1000) -> None:
         self.safe_mode = safe_mode
-        self.ttl_seconds = ttl_seconds
+        self.ttl_seconds = max(0, int(ttl_seconds))
+        self.max_pending = max(1, int(max_pending))
+        self._lock = threading.Lock()
         self._pending: dict[str, tuple[str, float]] = {}
 
     def _purge_expired(self, now: float) -> None:
@@ -135,26 +158,29 @@ class SafeModeGuard:
         if not self.safe_mode:
             return {"status": "approved", "action": action, "payload": payload}
 
-        now = time.monotonic()
-        self._purge_expired(now)
         fingerprint = payload_fingerprint(action, payload)
+        with self._lock:
+            now = time.monotonic()
+            self._purge_expired(now)
 
-        if confirmation_token:
-            entry = self._pending.pop(confirmation_token, None)
-            if entry is None:
-                raise SafeModeBlockedError(
-                    "Confirmation token is unknown, expired or already used. "
-                    "Run the tool again without a token to get a fresh preview."
-                )
-            if entry[0] != fingerprint:
-                raise SafeModeBlockedError(
-                    "Confirmation token does not match this request: the payload or the "
-                    "target rule changed since the preview. Review a fresh preview first."
-                )
-            return {"status": "approved", "action": action, "payload": payload}
+            if confirmation_token:
+                entry = self._pending.pop(confirmation_token, None)
+                if entry is None:
+                    raise SafeModeBlockedError(
+                        "Confirmation token is unknown, expired or already used. "
+                        "Run the tool again without a token to get a fresh preview."
+                    )
+                if not hmac.compare_digest(entry[0], fingerprint):
+                    raise SafeModeBlockedError(
+                        "Confirmation token does not match this request: the payload or the "
+                        "target rule changed since the preview. Review a fresh preview first."
+                    )
+                return {"status": "approved", "action": action, "payload": payload}
 
-        token = secrets.token_urlsafe(16)
-        self._pending[token] = (fingerprint, now + self.ttl_seconds)
+            while len(self._pending) >= self.max_pending:
+                del self._pending[next(iter(self._pending))]
+            token = secrets.token_urlsafe(16)
+            self._pending[token] = (fingerprint, now + self.ttl_seconds)
         return {
             "status": "dry_run",
             "requires_confirmation": True,
